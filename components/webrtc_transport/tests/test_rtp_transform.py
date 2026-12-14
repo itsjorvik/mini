@@ -71,6 +71,16 @@ int main(void)
     ctx.active_peer_generation = 8;
     assert(rtp_transform(&frame, &ctx) == ESP_PEER_ERR_NONE);
     assert(ctx.video_ssrc == 0x12345678 && ctx.video_ssrc_generation == 7);
+
+    ctx.sending_video = true;
+    frame = (esp_peer_rtp_frame_t){.orig_data = video, .orig_size = sizeof(video)};
+    assert(rtp_transform(&frame, &ctx) == ESP_PEER_ERR_NONE);
+    assert(ctx.video_ssrc == 0x12345678 && ctx.video_ssrc_generation == 8);
+
+    transport_ctx_t cold = {.active_peer_generation = 1};
+    frame = (esp_peer_rtp_frame_t){.orig_data = audio, .orig_size = sizeof(audio)};
+    assert(rtp_transform(&frame, &cold) == ESP_PEER_ERR_NONE);
+    assert(cold.video_ssrc == 0 && cold.video_ssrc_generation == 0);
     puts("audio preserves the video SSRC and peer generation: PASS");
 }
 """

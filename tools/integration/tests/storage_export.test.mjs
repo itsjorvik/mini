@@ -7,6 +7,7 @@ import { hostTestUsb } from '../lib/usb.mjs';
 test('a TF image download excludes a mount and releases the card on disconnect', { timeout: 180_000 }, async t => {
   const mini = await connect();
   const filename = `UEFI + logs ${Date.now()}%.img`;
+  const second = `other-${filename}`;
   const image = seededBytes(182, 16 * 1024 * 1024);
   const url = new URL('/storage/files/download', mini.url);
   url.searchParams.set('filename', filename);
@@ -19,6 +20,7 @@ test('a TF image download excludes a mount and releases the card on disconnect',
       await idle();
       await mini.rpc('unmountImage').catch(() => undefined);
       await mini.rpc('deleteStorageFile', { filename }).catch(() => undefined);
+      await mini.rpc('deleteStorageFile', { filename: second }).catch(() => undefined);
       await restoreUsb?.();
     } finally {
       await mini.close();
@@ -41,7 +43,7 @@ test('a TF image download excludes a mount and releases the card on disconnect',
   assert.equal((await mini.rpc('getStorageState')).exporting, true);
   await assert.rejects(mount());
   await assert.rejects(mini.rpc('deleteStorageFile', { filename }));
-  await assert.rejects(mini.rpc('startStorageFileUpload', { filename, size: image.length }));
+  await assert.rejects(mini.rpc('startStorageFileUpload', { filename: second, size: 512 }));
   controller.abort();
   await idle();
 

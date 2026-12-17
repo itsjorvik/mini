@@ -2457,13 +2457,25 @@ esp_err_t jetkvm_virtual_media_export_read(void *data, size_t length)
     return err;
 }
 
+static void discard_export_locked(void)
+{
+    if (!s_ctx.exporting) return;
+#if !FF_FS_TINY && FF_USE_DYN_BUFFER
+    /* The IDF close-retry patch keeps the sector buffer on error. A
+     * read-only export has no dirty data and never retries a failed close. */
+    if (s_ctx.image.buf) {
+        ff_memfree(s_ctx.image.buf);
+        s_ctx.image.buf = NULL;
+    }
+#endif
+    s_ctx.exporting = false;
+}
+
 void jetkvm_virtual_media_export_close(void)
 {
     if (lock_context() != ESP_OK) return;
-    if (s_ctx.exporting) {
-        if (card_detected()) (void)f_close(&s_ctx.image);
-        s_ctx.exporting = false;
-    }
+    if (s_ctx.exporting && card_detected()) (void)f_close(&s_ctx.image);
+    discard_export_locked();
     unlock_context();
 }
 
@@ -4231,7 +4243,7 @@ static void remove_storage_locked(void)
         }
         s_ctx.card = NULL;
     }
-    s_ctx.exporting = false;
+    discard_export_locked();
     memset(&s_ctx.image, 0, sizeof(s_ctx.image));
     memset(&s_ctx.upload, 0, sizeof(s_ctx.upload));
     memset(&s_ctx.upload_metadata, 0, sizeof(s_ctx.upload_metadata));

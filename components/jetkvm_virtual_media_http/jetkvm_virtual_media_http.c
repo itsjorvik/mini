@@ -1324,7 +1324,8 @@ static esp_err_t transfer_handler(httpd_req_t *request)
         return send_json_and_close(request, "409 Conflict", "{\"error\":\"Transfer in progress\"}");
     }
     esp_err_t err = httpd_req_async_handler_begin(request, &transfer->request);
-    if (err == ESP_OK && xTaskCreateWithCaps(async_transfer_worker, "http_transfer", 8192, transfer, 4, NULL,
+    const char *name = request->method == HTTP_GET ? "tf_export" : "http_upload";
+    if (err == ESP_OK && xTaskCreateWithCaps(async_transfer_worker, name, 8192, transfer, 4, NULL,
         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         (void)httpd_req_async_handler_complete(transfer->request);
         err = ESP_ERR_NO_MEM;

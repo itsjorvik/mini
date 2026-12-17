@@ -28,13 +28,15 @@ static struct {
              char app_constraint[32], system_constraint[32]; } request;
 } s_ota;
 static struct {
-    int *mutex, image;
+    int *mutex;
+    struct { char *buf; } image;
     uint32_t card_generation;
     bool filesystem_mounted, image_open, exporting, upload_open;
 } s_ctx;
 
 typedef struct { int fattrib; uint64_t fsize; char fname[256]; } FILINFO;
 static FILINFO file;
+static bool fail_close;
 static bool present, busy, revoked, cancel, disconnected, short_read, no_memory;
 static unsigned leases;
 static uint64_t read_count, sent_count;
@@ -48,11 +50,14 @@ static int result_status;
 #define make_image_path(name, path, length) (strcpy(path, name), ESP_OK)
 #define fat_result(result) (result)
 #define f_stat(path, info) (*(info) = file, ESP_OK)
-#define f_open(image, path, mode) (assert(!*(image)), *(image) = 1, ESP_OK)
-#define f_close(image) (assert(*(image)), *(image) = 0)
-static int f_read(int *image, void *data, size_t length, UINT *got)
+#define FF_FS_TINY 0
+#define FF_USE_DYN_BUFFER 1
+#define ff_memfree free
+#define f_open(fp, path, mode) (assert(!(fp)->buf), (fp)->buf = malloc(512), ESP_OK)
+#define f_close(fp) (fail_close ? -1 : (free((fp)->buf), (fp)->buf = NULL, ESP_OK))
+static int f_read(void *image, void *data, size_t length, UINT *got)
 {
-    assert(*image && *s_ctx.mutex && length <= 16384);
+    assert(image == &s_ctx.image && s_ctx.image.buf && *s_ctx.mutex && length <= 16384);
     *got = short_read ? length - 1 : length;
     ((char *)data)[0] = 'a';
     read_count += *got;
@@ -66,6 +71,7 @@ typedef struct { size_t internal_bytes, dma_bytes, psram_bytes, psram_largest_bl
 #define JETKVM_MEMORY_DOWNLOAD_LINK_RESERVE_BYTES 4096
 #define jetkvm_memory_policy_reserve(name, request, ticket) \
     ((void)(request), (void)(ticket), ++leases, true)
+#define jetkvm_memory_policy_download_connected(ticket) (leases == 1)
 #define jetkvm_memory_policy_release(ticket) (--leases)
 #define heap_caps_aligned_alloc(alignment, size, caps) (no_memory ? NULL : malloc(size))
 #define heap_caps_free free
@@ -113,7 +119,7 @@ static void get(const char *uri, int expected)
     header[0] = 0;
     storage_export_send(&(httpd_req_t){uri}, 1);
     assert(expected == result_status && !leases && !s_ctx.exporting && !s_ota.storage_export);
-    assert(!*s_ota.lock && !*s_ctx.mutex);
+    assert(!*s_ota.lock && !*s_ctx.mutex && !s_ctx.image.buf);
     if (expected) assert(!used && !read_count);
 }
 
@@ -155,10 +161,10 @@ int main(void)
     present = no_memory = true;
     get(url, 503);
     no_memory = false;
-    short_read = true;
+    short_read = fail_close = true;
     get(url, 0);
     assert(used && !sent_count);
-    short_read = false;
+    short_read = fail_close = false;
     disconnected = true;
     get(url, 0);
     assert(read_count && !sent_count);
@@ -166,11 +172,10 @@ int main(void)
     for (action = REVOKE; action <= CANCEL; ++action) {
         get(url, 0);
         assert(read_count == EXPORT_BUFFER_SIZE && sent_count < file.fsize);
-        if (!present) s_ctx.image = 0;
         present = true;
         revoked = cancel = false;
     }
-    assert(!busy && !s_ctx.image && auto_update_due());
+    assert(!busy && !s_ctx.image.buf && auto_update_due());
     assert(jetkvm_ota_try_update(NULL, NULL, false, false) == ESP_OK);
     get(url, 409);
     puts("TF image export: PASS");

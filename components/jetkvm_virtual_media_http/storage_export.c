@@ -147,19 +147,16 @@ void storage_export_send(httpd_req_t *request, uint32_t epoch)
             .psram_bytes = EXPORT_BUFFER_SIZE,
             .psram_largest_block = EXPORT_BUFFER_SIZE,
         };
-        char *buffer = NULL;
+        err = ESP_ERR_NO_MEM;
         if (jetkvm_memory_policy_reserve("storage_export", &memory, &reservation)) {
-            buffer = heap_caps_aligned_alloc(128, EXPORT_BUFFER_SIZE,
-                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            if (buffer) {
+            char *buffer = heap_caps_aligned_alloc(128, EXPORT_BUFFER_SIZE,
+                                                   MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (buffer && jetkvm_memory_policy_download_connected(&reservation)) {
                 stream_image(request, epoch, filename, size, buffer);
-                heap_caps_free(buffer);
-            } else {
-                err = ESP_ERR_NO_MEM;
+                err = ESP_OK;
             }
+            heap_caps_free(buffer);
             jetkvm_memory_policy_release(&reservation);
-        } else {
-            err = ESP_ERR_NO_MEM;
         }
         jetkvm_virtual_media_export_close();
     }

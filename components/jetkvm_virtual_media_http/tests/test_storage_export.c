@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 
 #include <assert.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -10,6 +11,8 @@ typedef int esp_err_t, TaskHandle_t;
 typedef unsigned UINT;
 enum { ESP_OK, ESP_ERR_INVALID_STATE, ESP_ERR_INVALID_ARG, ESP_ERR_NOT_FOUND,
        ESP_ERR_INVALID_SIZE, ESP_ERR_NO_MEM, AM_DIR = 16, FA_READ, FA_OPEN_EXISTING };
+#define JETKVM_VIRTUAL_MEDIA_UPLOAD_TOKEN_INVALID 0
+static _Atomic uint32_t s_format_epoch;
 #define IMAGES_FOLDER "/jetkvm/images"
 #define JETKVM_VIRTUAL_MEDIA_FILENAME_CAPACITY 256U
 #define pdTRUE 1
@@ -31,7 +34,9 @@ static struct {
     int *mutex;
     struct { char *buf; } image;
     uint32_t card_generation;
-    bool filesystem_mounted, image_open, exporting, upload_open;
+    bool filesystem_mounted, image_open, exporting, upload_open, upload_claim_pending;
+    unsigned upload_owner_token;
+    void *upload_staging;
 } s_ctx;
 
 typedef struct { int fattrib; uint64_t fsize; char fname[256]; } FILINFO;
@@ -148,7 +153,17 @@ int main(void)
     for (size_t i = 0; i < sizeof(invalid)/sizeof(*invalid); ++i) get(invalid[i], 400);
     get("?filename=PART~1.INC", 404);
     get("?filename=a+%2B%25.img&generation=6", 409);
-    bool *blocked[] = { &s_ctx.upload_open, &s_ctx.image_open, &s_ota.request.pending,
+    s_format_epoch = 1;
+    get(url, 409);
+    s_format_epoch = 2;
+    s_ctx.upload_open = true;
+    s_ctx.upload_owner_token = 1;
+    get(url, 409);
+    s_ctx.upload_owner_token = 0;
+    file.fsize = 65537;
+    get(url, 0);
+    assert(sent_count == file.fsize && s_ctx.upload_open);
+    bool *blocked[] = { &s_ctx.upload_claim_pending, &s_ctx.image_open, &s_ota.request.pending,
                         &s_ota.state.updating, &s_ota.side_active, &busy };
     for (size_t i = 0; i < sizeof(blocked)/sizeof(*blocked); ++i) {
         *blocked[i] = true;

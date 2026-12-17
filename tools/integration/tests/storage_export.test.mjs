@@ -21,6 +21,7 @@ test('a TF image download excludes a mount and releases the card on disconnect',
       await mini.rpc('unmountImage').catch(() => undefined);
       await mini.rpc('deleteStorageFile', { filename }).catch(() => undefined);
       await mini.rpc('deleteStorageFile', { filename: second }).catch(() => undefined);
+      await mini.rpc('deleteStorageFile', { filename: second + '.incomplete' }).catch(() => undefined);
       await restoreUsb?.();
     } finally {
       await mini.close();
@@ -38,6 +39,8 @@ test('a TF image download excludes a mount and releases the card on disconnect',
   assert.equal(refused.status, 409, await refused.text());
   await mini.rpc('unmountImage');
 
+  const idleUpload = await mini.rpc('startStorageFileUpload', { filename: second, size: 512 });
+  assert.equal((await mini.rpc('getStorageState')).exportAvailable, true);
   const paused = await fetch(url, { signal: controller.signal });
   assert.equal(paused.status, 200);
   assert.equal((await mini.rpc('getStorageState')).exporting, true);
@@ -47,6 +50,10 @@ test('a TF image download excludes a mount and releases the card on disconnect',
   controller.abort();
   await idle();
 
+  const resumed = await fetch(new URL(`/storage/upload?uploadId=${encodeURIComponent(idleUpload.dataChannel)}`, mini.url), {
+    method: 'POST', body: seededBytes(1, 512), signal: AbortSignal.timeout(30_000),
+  });
+  assert.equal(resumed.status, 200, await resumed.text());
   const response = await fetch(url, { signal: AbortSignal.timeout(60_000) });
   assert.equal(response.status, 200);
   assert.equal(Number(response.headers.get('content-length')), image.length);

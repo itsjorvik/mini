@@ -22,6 +22,8 @@ production = "\n".join([
     section(media, "static bool valid_filename(", "static esp_err_t trim_url("),
     section(media, "static bool filename_has_suffix_ascii_case_insensitive(",
             "static bool image_fits_lun("),
+    section(media, "static bool upload_has_writer_locked(",
+            "static jetkvm_virtual_media_format_result_t format_exfat_locked("),
     section(media, "esp_err_t jetkvm_virtual_media_export_open(",
             "esp_err_t jetkvm_virtual_media_delete_file("),
     section(ota, "static bool auto_update_due(", "static void ota_task("),

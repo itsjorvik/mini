@@ -2185,14 +2185,16 @@ static esp_err_t register_unmounted_card_locked(void)
     return ESP_OK;
 }
 
-jetkvm_virtual_media_format_result_t jetkvm_virtual_media_format_exfat(
+static bool upload_has_writer_locked(void)
+{
+    return s_ctx.upload_owner_token != JETKVM_VIRTUAL_MEDIA_UPLOAD_TOKEN_INVALID ||
+           s_ctx.upload_claim_pending || s_ctx.upload_staging != NULL;
+}
+
+static jetkvm_virtual_media_format_result_t format_exfat_locked(
     jetkvm_virtual_media_space_t *space)
 {
-    if (space == NULL || lock_context() != ESP_OK) {
-        return JETKVM_VIRTUAL_MEDIA_FORMAT_FAILED;
-    }
     if (s_ctx.exporting) {
-        unlock_context();
         return JETKVM_VIRTUAL_MEDIA_FORMAT_EXPORT_ACTIVE;
     }
     /* The card-detect task notices a removal within half a second; check
@@ -2202,16 +2204,12 @@ jetkvm_virtual_media_format_result_t jetkvm_virtual_media_format_exfat(
         .initialized = s_ctx.initialized,
         .card_present = s_ctx.card_present && card_detected(),
         .image_mounted = s_ctx.image_open,
-        .upload_has_writer =
-            s_ctx.upload_owner_token !=
-                JETKVM_VIRTUAL_MEDIA_UPLOAD_TOKEN_INVALID ||
-            s_ctx.upload_claim_pending || s_ctx.upload_staging != NULL,
+        .upload_has_writer = upload_has_writer_locked(),
         .upload_close_failed = s_ctx.upload_close_pending,
     };
     jetkvm_virtual_media_format_result_t admitted =
         jetkvm_storage_format_admit(&inputs);
     if (admitted != JETKVM_VIRTUAL_MEDIA_FORMAT_COMPLETED) {
-        unlock_context();
         return admitted;
     }
 
@@ -2221,7 +2219,6 @@ jetkvm_virtual_media_format_result_t jetkvm_virtual_media_format_exfat(
          * FatFs objects of the old filesystem: close them first. */
         if (service_upload_metadata_locked() != ESP_OK ||
             close_idle_upload_locked() != ESP_OK) {
-            unlock_context();
             return JETKVM_VIRTUAL_MEDIA_FORMAT_UPLOAD_ACTIVE;
         }
         ESP_LOGW(TAG, "formatting the mounted TF card as exFAT; its files "
@@ -2305,15 +2302,30 @@ jetkvm_virtual_media_format_result_t jetkvm_virtual_media_format_exfat(
             }
             s_ctx.card = NULL;
         }
-        unlock_context();
         return JETKVM_VIRTUAL_MEDIA_FORMAT_FAILED;
     }
     ESP_LOGI(TAG,
              "TF exFAT format complete; used=%" PRIu64 " free=%" PRIu64
              " bytes",
              space->bytes_used, space->bytes_free);
-    unlock_context();
     return JETKVM_VIRTUAL_MEDIA_FORMAT_COMPLETED;
+}
+
+/* Odd while formatting. A queued export must never follow its old
+ * filename onto a newly formatted filesystem. */
+static _Atomic uint32_t s_format_epoch;
+
+jetkvm_virtual_media_format_result_t jetkvm_virtual_media_format_exfat(
+    jetkvm_virtual_media_space_t *space)
+{
+    if (space == NULL || lock_context() != ESP_OK) {
+        return JETKVM_VIRTUAL_MEDIA_FORMAT_FAILED;
+    }
+    atomic_fetch_add(&s_format_epoch, 1U);
+    jetkvm_virtual_media_format_result_t result = format_exfat_locked(space);
+    atomic_fetch_add(&s_format_epoch, 1U);
+    unlock_context();
+    return result;
 }
 
 /* Names the medium: every mount, and every unmount that closes an image,
@@ -2335,7 +2347,7 @@ esp_err_t jetkvm_virtual_media_get_state(jetkvm_virtual_media_state_t *state)
     state->card_generation = s_ctx.card_generation;
     state->filesystem_mounted = s_ctx.filesystem_mounted;
     state->exporting = s_ctx.exporting;
-    state->upload_active = s_ctx.upload_open;
+    state->upload_active = upload_has_writer_locked();
     state->image_mounted = s_ctx.image_open;
     state->source = s_ctx.source;
     state->mode = s_ctx.mode;
@@ -2420,12 +2432,11 @@ esp_err_t jetkvm_virtual_media_export_open(const char *filename, const uint32_t 
         filename_is_upload_identity_metadata(filename)) {
         return ESP_ERR_INVALID_ARG;
     }
-    if (!s_ctx.mutex || xSemaphoreTake(s_ctx.mutex, pdMS_TO_TICKS(50)) != pdTRUE) {
-        return ESP_ERR_INVALID_STATE;
-    }
+    const uint32_t epoch = atomic_load(&s_format_epoch);
+    if ((epoch & 1U) || lock_context() != ESP_OK) return ESP_ERR_INVALID_STATE;
     esp_err_t err = ESP_ERR_INVALID_STATE;
-    if (s_ctx.filesystem_mounted && !s_ctx.image_open && !s_ctx.exporting &&
-        !s_ctx.upload_open &&
+    if (epoch == atomic_load(&s_format_epoch) && s_ctx.filesystem_mounted &&
+        !s_ctx.image_open && !s_ctx.exporting && !upload_has_writer_locked() &&
         (!generation || *generation == s_ctx.card_generation) && card_detected()) {
         err = make_image_path(filename, path, sizeof(path));
         FILINFO info;
@@ -3638,8 +3649,8 @@ esp_err_t jetkvm_virtual_media_claim_upload(
         unlock_context();
         return ESP_ERR_NOT_FOUND;
     }
-    if (s_ctx.upload_owner_token !=
-            JETKVM_VIRTUAL_MEDIA_UPLOAD_TOKEN_INVALID ||
+    if (s_ctx.exporting ||
+        s_ctx.upload_owner_token != JETKVM_VIRTUAL_MEDIA_UPLOAD_TOKEN_INVALID ||
         s_ctx.upload_staging != NULL || s_ctx.upload_close_pending ||
         s_ctx.upload_claim_pending) {
         unlock_context();

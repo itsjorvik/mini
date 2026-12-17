@@ -22,6 +22,7 @@ typedef struct {
 } hdmi_trace_event_t;
 
 void hdmi_trace_record(hdmi_trace_event_t event);
+void hdmi_trace_bridge_unavailable(bool unavailable);
 esp_err_t hdmi_trace_request(hdmi_trace_action_t action);
 bool hdmi_trace_pending(void);
 hdmi_trace_action_t hdmi_trace_take(void);

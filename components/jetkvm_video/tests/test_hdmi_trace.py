@@ -9,8 +9,10 @@ import tempfile
 video = Path(__file__).resolve().parents[1]
 transport = video.parent / 'webrtc_transport'
 capture = (video / 'jetkvm_video.c').read_text()
-start = capture.index('static void trace_service(')
+start = capture.index('static esp_err_t trace_service(app_ctx_t *ctx)\n{')
 service = capture[start:capture.index('\n}', start) + 2]
+start = capture.index('static esp_err_t tc_capture_one_with_rearms(')
+service += capture[start:capture.index('\n}', start) + 2]
 
 source = r'''
 #include <assert.h>
@@ -25,6 +27,8 @@ typedef int esp_err_t;
 #define ESP_ERR_TIMEOUT 2
 #define ESP_ERR_INVALID_STATE 3
 #define ESP_ERR_NOT_FINISHED 4
+#define ESP_ERR_NOT_SUPPORTED 5
+#define ESP_LOGW(...) ((void)0)
 #define ESP_ERROR_CHECK(call) assert((call) == ESP_OK)
 #define EXT_RAM_BSS_ATTR
 #define pdMS_TO_TICKS(t) (t)
@@ -56,7 +60,7 @@ static int httpd_resp_send_chunk(void *r, const char *data, size_t n)
 #include "hdmi_trace_http.c"
 
 typedef int tc358743_timings_t;
-typedef struct { int cam, bridge, active_timings; } app_ctx_t;
+typedef struct { int cam, bridge, active_timings; bool preview_only_active; } app_ctx_t;
 static app_ctx_t ctx = {.cam = 1, .active_timings = 1920};
 static int width = 1920, csi, phy;
 static bool s_capture_suspended;
@@ -65,17 +69,18 @@ static int tc_reset_phy(int *bridge) { assert(bridge == &ctx.bridge); ++phy; ret
 static int video_detect_timings(int *bridge, int *out) { (void)bridge; *out = width; return ESP_OK; }
 static bool timings_equal(int *a, int *b) { return *a == *b; }
 static int csi_restart_rx_phase(app_ctx_t *c, int n, const char *s)
-{ assert(c == &ctx && n == 0 && s); ++csi; return ESP_OK; }
-static void hdmi_stream_stop(app_ctx_t *c) { (void)c; assert(false); }
-static int csi_destroy(app_ctx_t *c) { (void)c; assert(false); return -1; }
+{ assert(c == &ctx && s); if (!n) ++csi; return ESP_OK; }
+static int tc_capture_one(app_ctx_t *c) { (void)c; now += 500000; return ESP_ERR_TIMEOUT; }
 ''' + service + r'''
 
-static bool stalled;
+static bool stalled, recovering, locking;
 static void vTaskDelay(int ticks)
 {
     assert(!s_lock);
     now += ticks * 1000;
-    if (!stalled) trace_service(&ctx);
+    if (recovering) hdmi_trace_bridge_unavailable(true);
+    else if (locking) assert(tc_capture_one_with_rearms(&ctx, 8, "candidate-lock") == ESP_ERR_TIMEOUT);
+    else if (!stalled) trace_service(&ctx);
 }
 static int post(const char *body, size_t n)
 {
@@ -114,6 +119,15 @@ int main(void)
     assert(post("phy",3) == 503);
     trace_service(&ctx);
     assert(phy == 1);
+    recovering = true;
+    int64_t requested = now;
+    assert(post("phy",3) == 409 && now - requested < 100000);
+    assert(post("csi",3) == 409);
+    recovering = false;
+    hdmi_trace_bridge_unavailable(false);
+    ctx.cam = 1;
+    locking = true;
+    assert(post("phy",3) == 200 && phy == 2);
     assert(hdmi_trace_download(NULL) == ESP_OK);
     for (unsigned i = 0; i < TRACE_ROWS + 8; ++i) {
         hdmi_trace_record((hdmi_trace_event_t){
@@ -146,9 +160,9 @@ with tempfile.TemporaryDirectory() as temp:
     assert [row['event'] for row in rows] == [
         'clean', 'noise', 'manualCsi', 'manualCsiResult', 'manualCsi',
         'manualCsiResult', 'blank', 'manualCsi', 'manualCsiResult',
-        'manualPhy', 'manualPhyResult', 'manualPhyExpired']
+        'manualPhy', 'manualPhyResult', 'manualPhyExpired', 'manualPhy', 'manualPhyResult']
     assert rows[1]['ms'] - rows[0]['ms'] == 3700
-    assert [row['result'] for row in rows if row['event'].endswith('Result')] == [3,0,3,0]
+    assert [row['result'] for row in rows if row['event'].endswith('Result')] == [3, 0, 3, 0, 0]
     assert rolled['overwrittenDuringDownload'] == 1
     assert rolled['dropped'] == len(rows) + 8
     assert [row['frames'] for row in rolled['events']] == list(range(9, 1032))

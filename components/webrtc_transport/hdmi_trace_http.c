@@ -76,6 +76,8 @@ esp_err_t hdmi_trace_post(httpd_req_t *req)
     case ESP_ERR_INVALID_STATE:
         return reply(req, "409 Conflict",
                      "Capture is inactive or the video mode changed. Wait for a stable signal and try again.");
+    case ESP_ERR_NOT_SUPPORTED:
+        return reply(req, "409 Conflict", "The HDMI receiver is recovering. Wait until it is ready, then try again.");
     case ESP_ERR_NOT_FINISHED:
         return reply(req, "409 Conflict", "A recovery action is still running. Check the picture in a few seconds.");
     case ESP_ERR_TIMEOUT:

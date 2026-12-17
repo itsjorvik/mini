@@ -3873,10 +3873,17 @@ static esp_err_t csi_restart_rx_phase(app_ctx_t *ctx, uint32_t attempt, const ch
     return result;
 }
 
+static esp_err_t trace_service(app_ctx_t *ctx);
+
 static esp_err_t tc_capture_one_with_rearms(app_ctx_t *ctx, uint32_t retries, const char *reason)
 {
     esp_err_t last_ret = ESP_ERR_TIMEOUT;
     for (uint32_t attempt = 0; attempt < retries; attempt++) {
+        if (hdmi_trace_pending() && !ctx->preview_only_active &&
+            !__atomic_load_n(&s_capture_suspended, __ATOMIC_ACQUIRE)) {
+            esp_err_t result = trace_service(ctx);
+            if (result != ESP_OK) return result;
+        }
         last_ret = tc_capture_one(ctx);
         if (last_ret == ESP_OK || last_ret != ESP_ERR_TIMEOUT) {
             return last_ret;
@@ -4068,6 +4075,10 @@ static esp_err_t tc_try_candidates_held(app_ctx_t *ctx,
 
 retry_candidate:
             ESP_RETURN_ON_ERROR(csi_destroy(ctx), TAG, "csi destroy failed");
+            if (hdmi_trace_pending() && !ctx->preview_only_active &&
+                !__atomic_load_n(&s_capture_suspended, __ATOMIC_ACQUIRE)) {
+                (void)trace_service(ctx);
+            }
             size_t video_working_set = 0U;
             esp_err_t ret = video_mode_prepare(
                 ctx, timings, candidate, &video_working_set);
@@ -5180,7 +5191,9 @@ static bool hdmi_health_check(app_ctx_t *ctx, hdmi_health_t *health,
              health->resets, HDMI_HEALTH_MAX_RESETS);
     hdmi_stream_stop(ctx);
     ESP_ERROR_CHECK(csi_destroy(ctx));
+    hdmi_trace_bridge_unavailable(true);
     const esp_err_t reset_ret = hdmi_bridge_reset(ctx);
+    hdmi_trace_bridge_unavailable(reset_ret != ESP_OK);
     hdmi_trace_record((hdmi_trace_event_t){.event = "healthReset", .result = reset_ret});
     if (reset_ret != ESP_OK) {
         hdmi_bridge_fault(ctx, "setup after a recovery reset", reset_ret);
@@ -5251,20 +5264,22 @@ static void trace_receiver(app_ctx_t *ctx, bool force)
     }
 }
 
-static void trace_service(app_ctx_t *ctx)
+/* Only a failed CSI rearm needs the caller's normal pipeline teardown. */
+static esp_err_t trace_service(app_ctx_t *ctx)
 {
     bool pending = hdmi_trace_pending();
     trace_receiver(ctx, !ctx->cam || pending);
-    if (!pending) return;
+    if (!pending) return ESP_OK;
     hdmi_trace_action_t action = hdmi_trace_take();
-    if (!action) return;
+    if (!action) return ESP_OK;
     hdmi_trace_record((hdmi_trace_event_t){
         .event = action == HDMI_TRACE_CSI ? "manualCsi" : "manualPhy",
     });
     esp_err_t result = ESP_ERR_INVALID_STATE;
+    esp_err_t rearm = ESP_OK;
     if (__atomic_load_n(&s_capture_suspended, __ATOMIC_ACQUIRE)) {
         hdmi_trace_finish(action, ESP_ERR_INVALID_STATE);
-        return;
+        return ESP_OK;
     }
     if (action == HDMI_TRACE_PHY) {
         result = tc_reset_phy(&ctx->bridge);
@@ -5274,15 +5289,12 @@ static void trace_service(app_ctx_t *ctx)
             timings_equal(&ctx->active_timings, &signal) &&
             !__atomic_load_n(&s_capture_suspended, __ATOMIC_ACQUIRE)) {
             result = csi_restart_rx_phase(ctx, 0, "manualRearm");
-            if (result != ESP_OK) {
-                /* A failed rearm can leave CSI stopped. */
-                hdmi_stream_stop(ctx);
-                ESP_ERROR_CHECK(csi_destroy(ctx));
-            }
+            rearm = result;
         }
     }
     hdmi_trace_finish(action, result);
     trace_receiver(ctx, true);
+    return rearm;
 }
 
 static void hdmi_capture_task(void *arg)
@@ -5394,6 +5406,7 @@ static void hdmi_capture_task(void *arg)
         const bool bridge_recovery_held = __atomic_load_n(
             &s_capture_suspended, __ATOMIC_ACQUIRE);
         if (ctx.bridge_fault.faulted && !bridge_recovery_held) {
+            hdmi_trace_bridge_unavailable(true);
             if (ctx.cam) {
                 ESP_ERROR_CHECK(csi_destroy(&ctx));
             }
@@ -5411,6 +5424,7 @@ static void hdmi_capture_task(void *arg)
             const int64_t reset_done_us = esp_timer_get_time();
             hdmi_bridge_fault_setup_done(&ctx.bridge_fault, reset_done_us,
                                          reset_ret == ESP_OK);
+            hdmi_trace_bridge_unavailable(ctx.bridge_fault.faulted);
             if (reset_ret != ESP_OK) {
                 ESP_LOGE(TAG,
                          "HDMI bridge setup %" PRIu32 " after fault %" PRIu32
@@ -5599,7 +5613,11 @@ static void hdmi_capture_task(void *arg)
         }
         if (!ctx.preview_only_active &&
             !__atomic_load_n(&s_capture_suspended, __ATOMIC_ACQUIRE)) {
-            trace_service(&ctx);
+            if (trace_service(&ctx) != ESP_OK) {
+                hdmi_stream_stop(&ctx);
+                ESP_ERROR_CHECK(csi_destroy(&ctx));
+                continue;
+            }
         }
         if (ctx.cam) {
             /* An OTA install holds the capture suspended: its sequential

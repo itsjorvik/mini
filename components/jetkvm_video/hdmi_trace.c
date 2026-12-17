@@ -17,9 +17,21 @@ static uint64_t s_count;
 static struct {
     hdmi_trace_action_t action;
     bool running;
+    bool bridge_unavailable;
     int64_t deadline_us;
     esp_err_t result;
 } s_request;
+
+void hdmi_trace_bridge_unavailable(bool unavailable)
+{
+    portENTER_CRITICAL(&s_lock);
+    s_request.bridge_unavailable = unavailable;
+    if (unavailable && !s_request.running && s_request.action != HDMI_TRACE_NONE) {
+        s_request.result = ESP_ERR_NOT_SUPPORTED;
+        s_request.action = HDMI_TRACE_NONE;
+    }
+    portEXIT_CRITICAL(&s_lock);
+}
 
 void hdmi_trace_record(hdmi_trace_event_t event)
 {
@@ -35,6 +47,10 @@ esp_err_t hdmi_trace_request(hdmi_trace_action_t action)
 {
     const int64_t deadline_us = esp_timer_get_time() + ACTION_WAIT_US;
     portENTER_CRITICAL(&s_lock);
+    if (s_request.bridge_unavailable) {
+        portEXIT_CRITICAL(&s_lock);
+        return ESP_ERR_NOT_SUPPORTED;
+    }
     if (s_request.action != HDMI_TRACE_NONE) {
         portEXIT_CRITICAL(&s_lock);
         return ESP_ERR_NOT_FINISHED;

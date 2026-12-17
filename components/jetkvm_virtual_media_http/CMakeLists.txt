@@ -43,7 +43,7 @@ idf_component_register(
     INCLUDE_DIRS "include"
     REQUIRES jetkvm_access esp_http_server esp_timer espressif__cjson heap soc
              jetkvm_memory_policy jetkvm_virtual_media
-    PRIV_REQUIRES jetkvm_board_config sdmmc jetkvm_ota
+    PRIV_REQUIRES jetkvm_board_config sdmmc jetkvm_ota esp-tls
 )
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE

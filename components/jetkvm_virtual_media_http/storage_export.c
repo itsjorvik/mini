@@ -3,11 +3,13 @@
 #include "storage_export.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "esp_heap_caps.h"
+#include "esp_tls.h"
 #include "http_upload_gate.h"
 #include "jetkvm_access.h"
 #include "jetkvm_memory_policy.h"
@@ -79,12 +81,23 @@ static bool wait_cancelled(void *ctx)
 {
     const export_wait_t *wait = ctx;
     if (!authorized(wait->request, wait->epoch)) return true;
-    /* Peek only. The HTTPD transport owns the socket, including any TLS data. */
     char byte;
     int fd = httpd_req_to_sockfd(wait->request);
     int received = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
-    return received == 0 || (received < 0 && errno != EWOULDBLOCK &&
-                            errno != EAGAIN && errno != EINTR);
+    if (received < 0) return errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR;
+    if (received == 0) return true;
+    httpd_handle_t server = wait->request->handle;
+    if (!httpd_sess_get_transport_ctx(server, fd)) return false;
+
+    /* A TLS close_notify precedes the FIN. HTTPD's TLS receive override
+     * ignores MSG_DONTWAIT, so make the socket nonblocking for a partial
+     * record. This GET has no body and closes after its only response. */
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return true;
+    received = httpd_socket_recv(server, fd, &byte, 1, 0);
+    if (fcntl(fd, F_SETFL, flags) < 0) return true;
+    return received <= 0 && received != ESP_TLS_ERR_SSL_WANT_READ &&
+           received != ESP_TLS_ERR_SSL_WANT_WRITE && received != HTTPD_SOCK_ERR_TIMEOUT;
 }
 
 static bool send_all(httpd_req_t *request, uint32_t epoch, const char *data, size_t length)

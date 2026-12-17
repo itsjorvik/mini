@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -51,6 +52,7 @@ static unsigned leases;
 static uint64_t read_count, sent_count;
 static unsigned contention;
 static bool format_while_waiting;
+static bool incoming;
 static int take(int *lock, unsigned timeout)
 {
     if (lock == s_ctx.mutex && timeout && contention) {
@@ -64,7 +66,7 @@ static int take(int *lock, unsigned timeout)
 static int peek(void)
 {
     errno = EAGAIN;
-    return disconnected ? 0 : -1;
+    return incoming ? 1 : disconnected ? 0 : -1;
 }
 #define recv(fd, byte, len, flags) ((void)(fd), (void)(byte), peek())
 static char header[1024];
@@ -91,7 +93,32 @@ static int f_read(void *image, void *data, size_t length, UINT *got)
     return ESP_OK;
 }
 
-typedef struct { const char *uri; } httpd_req_t;
+typedef void *httpd_handle_t;
+typedef struct { const char *uri; httpd_handle_t handle; } httpd_req_t;
+enum { ESP_TLS_ERR_SSL_WANT_READ = -10, ESP_TLS_ERR_SSL_WANT_WRITE = -11,
+       HTTPD_SOCK_ERR_TIMEOUT = -3 };
+static bool tls_alert, partial_record;
+static int socket_flags;
+static int set_flags(int fd, int cmd, int flags)
+{
+    assert(fd == 1);
+    if (cmd == F_GETFL) return socket_flags;
+    assert(cmd == F_SETFL);
+    socket_flags = flags;
+    return 0;
+}
+static int read_record(void)
+{
+    assert(socket_flags & O_NONBLOCK);
+    if (partial_record) {
+        partial_record = false;
+        return ESP_TLS_ERR_SSL_WANT_READ;
+    }
+    return 0;
+}
+#define fcntl set_flags
+#define httpd_sess_get_transport_ctx(server, fd) ((server) && tls_alert)
+#define httpd_socket_recv(server, fd, data, size, flags) read_record()
 typedef int jetkvm_memory_policy_reservation_t;
 typedef struct { size_t internal_bytes, dma_bytes, psram_bytes, psram_largest_block; }
     jetkvm_memory_policy_request_t;
@@ -144,7 +171,7 @@ static void get(const char *uri, int expected)
 {
     read_count = sent_count = used = result_status = 0;
     header[0] = 0;
-    storage_export_send(&(httpd_req_t){uri}, 1);
+    storage_export_send(&(httpd_req_t){uri, &result_status}, 1);
     assert(expected == result_status && !leases && !s_ctx.exporting && !s_ota.storage_export);
     assert(!*s_ota.lock && !*s_ctx.mutex && !s_ctx.image.buf);
     if (expected) assert(!used && !read_count);
@@ -187,6 +214,11 @@ int main(void)
     get(url, 0);
     assert(!used && !read_count && contention == 1);
     disconnected = false;
+    contention = 4;
+    incoming = tls_alert = partial_record = true;
+    get(url, 0);
+    assert(!used && !read_count && contention == 2 && !socket_flags);
+    incoming = tls_alert = false;
     s_ctx.upload_open = true;
     s_ctx.upload_owner_token = 1;
     get(url, 409);

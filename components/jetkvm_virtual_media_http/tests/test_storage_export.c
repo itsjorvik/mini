@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 
 #include <assert.h>
+#include <errno.h>
+#include <sys/socket.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -10,13 +12,15 @@
 typedef int esp_err_t, TaskHandle_t;
 typedef unsigned UINT;
 enum { ESP_OK, ESP_ERR_INVALID_STATE, ESP_ERR_INVALID_ARG, ESP_ERR_NOT_FOUND,
-       ESP_ERR_INVALID_SIZE, ESP_ERR_NO_MEM, AM_DIR = 16, FA_READ, FA_OPEN_EXISTING };
+       ESP_ERR_INVALID_SIZE, ESP_ERR_NO_MEM, ESP_ERR_NOT_FINISHED, AM_DIR = 16, FA_READ, FA_OPEN_EXISTING };
 #define JETKVM_VIRTUAL_MEDIA_UPLOAD_TOKEN_INVALID 0
 static _Atomic uint32_t s_format_epoch;
 #define IMAGES_FOLDER "/jetkvm/images"
 #define JETKVM_VIRTUAL_MEDIA_FILENAME_CAPACITY 256U
 #define pdTRUE 1
-#define xSemaphoreTake(lock, timeout) (*(lock) ? 0 : (*(lock) = 1))
+#define portMAX_DELAY UINT32_MAX
+#define pdMS_TO_TICKS(ms) (ms)
+#define xSemaphoreTake(lock, timeout) take(lock, timeout)
 #define xSemaphoreGive(lock) (*(lock) = 0)
 #define xTaskNotifyGive(task) ((void)(task))
 #define esp_timer_get_time() 10
@@ -45,6 +49,24 @@ static bool fail_close;
 static bool present, busy, revoked, cancel, disconnected, short_read, no_memory;
 static unsigned leases;
 static uint64_t read_count, sent_count;
+static unsigned contention;
+static bool format_while_waiting;
+static int take(int *lock, unsigned timeout)
+{
+    if (lock == s_ctx.mutex && timeout && contention) {
+        if (format_while_waiting) s_format_epoch += 2;
+        --contention;
+        return 0;
+    }
+    assert(!*lock);
+    return *lock = 1;
+}
+static int peek(void)
+{
+    errno = EAGAIN;
+    return disconnected ? 0 : -1;
+}
+#define recv(fd, byte, len, flags) ((void)(fd), (void)(byte), peek())
 static char header[1024];
 static size_t used;
 static int result_status;
@@ -84,8 +106,8 @@ typedef struct { size_t internal_bytes, dma_bytes, psram_bytes, psram_largest_bl
 #define jetkvm_storage_download_release_export() (busy = false)
 #define http_upload_gate_cancelled() cancel
 #define jetkvm_access_epoch_valid(epoch) ((epoch) == 1 && !revoked)
-#define jetkvm_access_admits_socket(request) ((request) != NULL)
-#define httpd_req_to_sockfd(request) (request)
+#define jetkvm_access_admits_socket(fd) ((fd) >= 0)
+#define httpd_req_to_sockfd(request) ((request) ? 1 : -1)
 #define httpd_resp_set_status(request, text) (result_status = atoi(text))
 #define httpd_resp_set_type(request, type) ((void)(request))
 #define httpd_resp_set_hdr(request, key, value) ((void)0)
@@ -156,13 +178,23 @@ int main(void)
     s_format_epoch = 1;
     get(url, 409);
     s_format_epoch = 2;
+    contention = 3;
+    format_while_waiting = true;
+    get(url, 409);
+    assert(contention == 2);
+    format_while_waiting = false;
+    disconnected = true;
+    get(url, 0);
+    assert(!used && !read_count && contention == 1);
+    disconnected = false;
     s_ctx.upload_open = true;
     s_ctx.upload_owner_token = 1;
     get(url, 409);
     s_ctx.upload_owner_token = 0;
+    contention = 4;
     file.fsize = 65537;
     get(url, 0);
-    assert(sent_count == file.fsize && s_ctx.upload_open);
+    assert(sent_count == file.fsize && !contention && s_ctx.upload_open);
     bool *blocked[] = { &s_ctx.upload_claim_pending, &s_ctx.image_open, &s_ota.request.pending,
                         &s_ota.state.updating, &s_ota.side_active, &busy };
     for (size_t i = 0; i < sizeof(blocked)/sizeof(*blocked); ++i) {

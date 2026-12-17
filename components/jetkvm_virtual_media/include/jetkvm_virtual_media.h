@@ -210,8 +210,9 @@ typedef struct {
  */
 esp_err_t jetkvm_virtual_media_init(void);
 
-esp_err_t jetkvm_virtual_media_export_open(const char *filename, const uint32_t *generation,
-                                           uint64_t *size);
+esp_err_t jetkvm_virtual_media_export_open(
+    const char *filename, const uint32_t *generation, uint64_t *size,
+    bool (*cancelled)(void *ctx), void *ctx);
 esp_err_t jetkvm_virtual_media_export_read(void *data, size_t length);
 void jetkvm_virtual_media_export_close(void);
 

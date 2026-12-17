@@ -2,6 +2,7 @@
 
 #include "storage_export.h"
 
+#include <errno.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
@@ -13,6 +14,7 @@
 #include "jetkvm_ota.h"
 #include "jetkvm_storage_download.h"
 #include "jetkvm_virtual_media.h"
+#include "lwip/sockets.h"
 
 #define EXPORT_BUFFER_SIZE (16U * 1024U)
 
@@ -66,6 +68,23 @@ static bool authorized(httpd_req_t *request, uint32_t epoch)
 {
     return !http_upload_gate_cancelled() && jetkvm_access_epoch_valid(epoch) &&
            jetkvm_access_admits_socket(httpd_req_to_sockfd(request));
+}
+
+typedef struct {
+    httpd_req_t *request;
+    uint32_t epoch;
+} export_wait_t;
+
+static bool wait_cancelled(void *ctx)
+{
+    const export_wait_t *wait = ctx;
+    if (!authorized(wait->request, wait->epoch)) return true;
+    /* Peek only. The HTTPD transport owns the socket, including any TLS data. */
+    char byte;
+    int fd = httpd_req_to_sockfd(wait->request);
+    int received = recv(fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT);
+    return received == 0 || (received < 0 && errno != EWOULDBLOCK &&
+                            errno != EAGAIN && errno != EINTR);
 }
 
 static bool send_all(httpd_req_t *request, uint32_t epoch, const char *data, size_t length)
@@ -137,8 +156,9 @@ void storage_export_send(httpd_req_t *request, uint32_t epoch)
         return;
     }
     uint64_t size;
+    export_wait_t wait = {.request = request, .epoch = epoch};
     esp_err_t err = jetkvm_virtual_media_export_open(
-        filename, has_generation ? &generation : NULL, &size);
+        filename, has_generation ? &generation : NULL, &size, wait_cancelled, &wait);
     if (err == ESP_OK) {
         jetkvm_memory_policy_reservation_t reservation = {0};
         const jetkvm_memory_policy_request_t memory = {
@@ -162,6 +182,7 @@ void storage_export_send(httpd_req_t *request, uint32_t epoch)
     }
     jetkvm_storage_download_release_export();
     jetkvm_ota_storage_export_end();
+    if (err == ESP_ERR_NOT_FINISHED || !authorized(request, epoch)) return;
     if (err == ESP_ERR_INVALID_ARG) {
         refuse(request, "400 Bad Request", "Select a complete image.");
     } else if (err == ESP_ERR_NOT_FOUND) {

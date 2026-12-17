@@ -2192,9 +2192,20 @@ static bool upload_has_writer_locked(void)
 }
 
 static jetkvm_virtual_media_format_result_t format_exfat_locked(
+    jetkvm_virtual_media_space_t *space);
+
+/* Odd while formatting. A queued export must never follow its old
+ * filename onto a newly formatted filesystem. */
+static _Atomic uint32_t s_format_epoch;
+
+jetkvm_virtual_media_format_result_t jetkvm_virtual_media_format_exfat(
     jetkvm_virtual_media_space_t *space)
 {
+    if (space == NULL || lock_context() != ESP_OK) {
+        return JETKVM_VIRTUAL_MEDIA_FORMAT_FAILED;
+    }
     if (s_ctx.exporting) {
+        unlock_context();
         return JETKVM_VIRTUAL_MEDIA_FORMAT_EXPORT_ACTIVE;
     }
     /* The card-detect task notices a removal within half a second; check
@@ -2210,17 +2221,27 @@ static jetkvm_virtual_media_format_result_t format_exfat_locked(
     jetkvm_virtual_media_format_result_t admitted =
         jetkvm_storage_format_admit(&inputs);
     if (admitted != JETKVM_VIRTUAL_MEDIA_FORMAT_COMPLETED) {
+        unlock_context();
         return admitted;
     }
 
+    if (s_ctx.filesystem_mounted &&
+        (service_upload_metadata_locked() != ESP_OK || close_idle_upload_locked() != ESP_OK)) {
+        unlock_context();
+        return JETKVM_VIRTUAL_MEDIA_FORMAT_UPLOAD_ACTIVE;
+    }
+    atomic_fetch_add(&s_format_epoch, 1U);
+    jetkvm_virtual_media_format_result_t result = format_exfat_locked(space);
+    atomic_fetch_add(&s_format_epoch, 1U);
+    unlock_context();
+    return result;
+}
+
+static jetkvm_virtual_media_format_result_t format_exfat_locked(
+    jetkvm_virtual_media_space_t *space)
+{
     esp_err_t error = ESP_OK;
     if (s_ctx.filesystem_mounted) {
-        /* An upload without a writer and the upload identity files hold
-         * FatFs objects of the old filesystem: close them first. */
-        if (service_upload_metadata_locked() != ESP_OK ||
-            close_idle_upload_locked() != ESP_OK) {
-            return JETKVM_VIRTUAL_MEDIA_FORMAT_UPLOAD_ACTIVE;
-        }
         ESP_LOGW(TAG, "formatting the mounted TF card as exFAT; its files "
                       "are erased");
     } else {
@@ -2309,23 +2330,6 @@ static jetkvm_virtual_media_format_result_t format_exfat_locked(
              " bytes",
              space->bytes_used, space->bytes_free);
     return JETKVM_VIRTUAL_MEDIA_FORMAT_COMPLETED;
-}
-
-/* Odd while formatting. A queued export must never follow its old
- * filename onto a newly formatted filesystem. */
-static _Atomic uint32_t s_format_epoch;
-
-jetkvm_virtual_media_format_result_t jetkvm_virtual_media_format_exfat(
-    jetkvm_virtual_media_space_t *space)
-{
-    if (space == NULL || lock_context() != ESP_OK) {
-        return JETKVM_VIRTUAL_MEDIA_FORMAT_FAILED;
-    }
-    atomic_fetch_add(&s_format_epoch, 1U);
-    jetkvm_virtual_media_format_result_t result = format_exfat_locked(space);
-    atomic_fetch_add(&s_format_epoch, 1U);
-    unlock_context();
-    return result;
 }
 
 /* Names the medium: every mount, and every unmount that closes an image,
@@ -2423,17 +2427,22 @@ esp_err_t jetkvm_virtual_media_list_files(jetkvm_virtual_media_file_list_t *list
 
 /* One FatFs FIL serves either USB or the sole HTTP reader. Never hold the
  * card lock across a socket write. A removal invalidates the FIL under it. */
-esp_err_t jetkvm_virtual_media_export_open(const char *filename, const uint32_t *generation,
-                                           uint64_t *size)
+esp_err_t jetkvm_virtual_media_export_open(
+    const char *filename, const uint32_t *generation, uint64_t *size,
+    bool (*cancelled)(void *ctx), void *ctx)
 {
     char path[sizeof(IMAGES_FOLDER) + JETKVM_VIRTUAL_MEDIA_FILENAME_CAPACITY + 2U];
-    if (!size || !valid_filename(filename) ||
+    if (!size || !cancelled || !valid_filename(filename) ||
         filename_has_suffix_ascii_case_insensitive(filename, TF_UPLOAD_INCOMPLETE_SUFFIX) ||
         filename_is_upload_identity_metadata(filename)) {
         return ESP_ERR_INVALID_ARG;
     }
     const uint32_t epoch = atomic_load(&s_format_epoch);
-    if ((epoch & 1U) || lock_context() != ESP_OK) return ESP_ERR_INVALID_STATE;
+    if ((epoch & 1U) || !s_ctx.mutex) return ESP_ERR_INVALID_STATE;
+    while (xSemaphoreTake(s_ctx.mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+        if (cancelled(ctx)) return ESP_ERR_NOT_FINISHED;
+        if (epoch != atomic_load(&s_format_epoch)) return ESP_ERR_INVALID_STATE;
+    }
     esp_err_t err = ESP_ERR_INVALID_STATE;
     if (epoch == atomic_load(&s_format_epoch) && s_ctx.filesystem_mounted &&
         !s_ctx.image_open && !s_ctx.exporting && !upload_has_writer_locked() &&

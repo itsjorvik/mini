@@ -115,6 +115,7 @@ typedef struct {
     bool filesystem_mounted;
     FIL image;
     bool image_open;
+    bool exporting;
     bool image_writable;
     bool image_dirty;
     jetkvm_virtual_media_source_t source;
@@ -2190,6 +2191,10 @@ jetkvm_virtual_media_format_result_t jetkvm_virtual_media_format_exfat(
     if (space == NULL || lock_context() != ESP_OK) {
         return JETKVM_VIRTUAL_MEDIA_FORMAT_FAILED;
     }
+    if (s_ctx.exporting) {
+        unlock_context();
+        return JETKVM_VIRTUAL_MEDIA_FORMAT_EXPORT_ACTIVE;
+    }
     /* The card-detect task notices a removal within half a second; check
      * the pin once more immediately before the destructive operation. The
      * task owns card_present and ends what uses a removed card. */
@@ -2329,6 +2334,8 @@ esp_err_t jetkvm_virtual_media_get_state(jetkvm_virtual_media_state_t *state)
     state->card_present = s_ctx.card_present;
     state->card_generation = s_ctx.card_generation;
     state->filesystem_mounted = s_ctx.filesystem_mounted;
+    state->exporting = s_ctx.exporting;
+    state->upload_active = s_ctx.upload_open;
     state->image_mounted = s_ctx.image_open;
     state->source = s_ctx.source;
     state->mode = s_ctx.mode;
@@ -2402,6 +2409,64 @@ esp_err_t jetkvm_virtual_media_list_files(jetkvm_virtual_media_file_list_t *list
     return result != FR_OK ? fat_result(result) : fat_result(close_result);
 }
 
+/* One FatFs FIL serves either USB or the sole HTTP reader. Never hold the
+ * card lock across a socket write. A removal invalidates the FIL under it. */
+esp_err_t jetkvm_virtual_media_export_open(const char *filename, const uint32_t *generation,
+                                           uint64_t *size)
+{
+    char path[sizeof(IMAGES_FOLDER) + JETKVM_VIRTUAL_MEDIA_FILENAME_CAPACITY + 2U];
+    if (!size || !valid_filename(filename) ||
+        filename_has_suffix_ascii_case_insensitive(filename, TF_UPLOAD_INCOMPLETE_SUFFIX) ||
+        filename_is_upload_identity_metadata(filename)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (!s_ctx.mutex || xSemaphoreTake(s_ctx.mutex, pdMS_TO_TICKS(50)) != pdTRUE) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t err = ESP_ERR_INVALID_STATE;
+    if (s_ctx.filesystem_mounted && !s_ctx.image_open && !s_ctx.exporting &&
+        !s_ctx.upload_open &&
+        (!generation || *generation == s_ctx.card_generation) && card_detected()) {
+        err = make_image_path(filename, path, sizeof(path));
+        FILINFO info;
+        if (err == ESP_OK) err = fat_result(f_stat(path, &info));
+        /* Reject 8.3 aliases of partial images and private resume metadata. */
+        if (err == ESP_OK && ((info.fattrib & AM_DIR) || strcmp(info.fname, filename))) {
+            err = ESP_ERR_NOT_FOUND;
+        }
+        if (err == ESP_OK) err = fat_result(f_open(&s_ctx.image, path, FA_READ | FA_OPEN_EXISTING));
+        if (err == ESP_OK) {
+            s_ctx.exporting = true;
+            *size = (uint64_t)info.fsize;
+        }
+    }
+    unlock_context();
+    return err;
+}
+
+esp_err_t jetkvm_virtual_media_export_read(void *data, size_t length)
+{
+    if (lock_context() != ESP_OK) return ESP_ERR_INVALID_STATE;
+    esp_err_t err = ESP_ERR_NOT_FOUND;
+    if (s_ctx.exporting && card_detected()) {
+        UINT got = 0;
+        err = fat_result(f_read(&s_ctx.image, data, length, &got));
+        if (err == ESP_OK && got != length) err = ESP_ERR_INVALID_SIZE;
+    }
+    unlock_context();
+    return err;
+}
+
+void jetkvm_virtual_media_export_close(void)
+{
+    if (lock_context() != ESP_OK) return;
+    if (s_ctx.exporting) {
+        if (card_detected()) (void)f_close(&s_ctx.image);
+        s_ctx.exporting = false;
+    }
+    unlock_context();
+}
+
 esp_err_t jetkvm_virtual_media_delete_file(const char *filename)
 {
     char path[sizeof(IMAGES_FOLDER) +
@@ -2412,7 +2477,7 @@ esp_err_t jetkvm_virtual_media_delete_file(const char *filename)
                         ESP_ERR_INVALID_ARG, TAG,
                         "reserved upload identity filename");
     ESP_RETURN_ON_ERROR(lock_context(), TAG, "failed to lock");
-    if (!s_ctx.filesystem_mounted) {
+    if (!s_ctx.filesystem_mounted || s_ctx.exporting) {
         unlock_context();
         return ESP_ERR_INVALID_STATE;
     }
@@ -2530,7 +2595,7 @@ esp_err_t jetkvm_virtual_media_mount(const char *filename,
     ESP_RETURN_ON_ERROR(make_image_path(filename, path, sizeof(path)), TAG,
                         "invalid filename");
     ESP_RETURN_ON_ERROR(lock_context(), TAG, "failed to lock");
-    if (!s_ctx.filesystem_mounted) {
+    if (!s_ctx.filesystem_mounted || s_ctx.exporting) {
         unlock_context();
         return ESP_ERR_INVALID_STATE;
     }
@@ -2660,7 +2725,7 @@ esp_err_t jetkvm_virtual_media_mount_http(
         jetkvm_memory_policy_control_free(trimmed);
         return lock_error;
     }
-    if (!s_ctx.initialized || s_ctx.image_open) {
+    if (!s_ctx.initialized || s_ctx.image_open || s_ctx.exporting) {
         unlock_context();
         jetkvm_http_range_reader_close(reader);
         jetkvm_memory_policy_control_free(trimmed);
@@ -2693,7 +2758,7 @@ esp_err_t jetkvm_virtual_media_mount_builtin_installer(void)
         unlock_context();
         return ESP_ERR_NOT_SUPPORTED;
     }
-    if (s_ctx.image_open) {
+    if (s_ctx.image_open || s_ctx.exporting) {
         unlock_context();
         return ESP_ERR_INVALID_STATE;
     }
@@ -3380,7 +3445,7 @@ esp_err_t jetkvm_virtual_media_start_upload(
         "upload identity temporary path too long");
 
     ESP_RETURN_ON_ERROR(lock_context(), TAG, "failed to lock");
-    if (!s_ctx.filesystem_mounted) {
+    if (!s_ctx.filesystem_mounted || s_ctx.exporting) {
         unlock_context();
         return ESP_ERR_INVALID_STATE;
     }
@@ -4166,6 +4231,7 @@ static void remove_storage_locked(void)
         }
         s_ctx.card = NULL;
     }
+    s_ctx.exporting = false;
     memset(&s_ctx.image, 0, sizeof(s_ctx.image));
     memset(&s_ctx.upload, 0, sizeof(s_ctx.upload));
     memset(&s_ctx.upload_metadata, 0, sizeof(s_ctx.upload_metadata));

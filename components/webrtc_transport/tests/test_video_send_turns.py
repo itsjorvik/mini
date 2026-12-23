@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""The input and the sound get turns between the packets of one video frame.
-
-Runs the transport's esp_peer_video_packet_sent() behind esp_peer's own
-packet writer and esp_peer_send_video()."""
-
 from pathlib import Path
 import re
 import subprocess
@@ -194,7 +189,6 @@ int main(void)
     assert(receives == 1 && waiting == 0 && !atomic_load(&s_datagram_waits));
     assert(s_ctx.send_turn_receive_us == 2 * POLL_US);
 
-    /* A turn that left datagrams in the socket is followed by another. */
     reset(100);
     waiting = 5;
     atomic_store(&s_datagram_waits, true);
@@ -244,7 +238,6 @@ int main(void)
     assert(packets == 15 && receives == 2 && reports == 1 && sounds == 1);
     assert(send_frame() == ESP_PEER_ERR_WRONG_STATE && packets == 15);
 
-    /* No turn while the data channel is not up. */
     reset(100);
     s_ctx.peer_connected = false;
     atomic_store(&s_datagram_waits, true);

@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""A full transmit queue: esp_peer's UDP send with the transport's sleep."""
-
 from pathlib import Path
 import subprocess
 import tempfile
@@ -127,7 +125,6 @@ static int send_at(int64_t start_us, int64_t full_us)
 }
 int main(void)
 {
-    /* Room at once: no wait. */
     assert(send_at(3000, 0) == 1200 && sends == 1 && timer_starts == 0);
 
     /* One datagram drains: the send goes on after 1 ms, not after 20. */
@@ -147,12 +144,10 @@ int main(void)
     assert(send_at(3000, 500) == 1200 && sends == 2);
     assert(send_at(3000, INT64_MAX / 2) == -200 && sends == 8 && errors_logged == 0);
 
-    /* Any other error is final and logged. */
     send_error = EHOSTUNREACH;
     assert(send_at(3000, 500) == -1 && sends == 1 && errors_logged == 1 && timer_starts == 0);
     send_error = ENOBUFS;
 
-    /* Also when it follows a full queue, up to the last attempt. */
     for (unreachable_from = 2; unreachable_from <= 8; ++unreachable_from) {
         assert(send_at(3000, INT64_MAX / 2) == -1);
         assert(sends == unreachable_from && errors_logged == 1);
